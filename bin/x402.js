@@ -50,6 +50,8 @@ options
   --budget-usd <n>     refuse once this invocation would sign for more than this in total
   --network <caip2>    only pay on this network, e.g. eip155:8453; repeatable
   --store <path>       where passes are filed (default ~/.config/x402-client/passes.json)
+  -k, --idempotency-key <k>  make a retried pay/fetch safe: the same key returns the
+                       first result instead of paying again (claims persist on disk)
   -H, --header <k: v>  extra request header; repeatable
   --json               print machine-readable output for pass and fetch
   --ttl <8h|7d>        how long an unlock lasts (default 7d, at most 7d)
@@ -73,6 +75,7 @@ function parse(argv) {
     else if (a === '--pay-to') opts.payTo.push(next());
     else if (a === '--budget-usd') opts.budgetUsd = Number(next());
     else if (a === '--store') opts.store = next();
+    else if (a === '-k' || a === '--idempotency-key') opts.idempotencyKey = next();
     else if (a === '--ttl') opts.ttl = next();
     else if (a === '-H' || a === '--header') opts.headers.push(next());
     else if (a.startsWith('-')) fail(`unknown option ${a}`);
@@ -222,6 +225,9 @@ async function main() {
   const client = createClient({
     key: key ?? undefined,
     store,
+    // The CLI is invoked once per payment, so a claim has to survive the
+    // process to protect a retried invocation: file-backed, like passes.
+    idempotencyStore: 'file',
     maxUsd: Number.isFinite(opts.maxUsd) ? opts.maxUsd : undefined,
     budgetUsd: Number.isFinite(opts.budgetUsd) ? opts.budgetUsd : undefined,
     payTo: payToFrom(opts),
@@ -251,7 +257,10 @@ async function main() {
   }
 
   if (command === 'pay') {
-    const result = await client.pay(url, { init: { headers: headersFrom(opts.headers) } });
+    const result = await client.pay(url, {
+      init: { headers: headersFrom(opts.headers) },
+      idempotencyKey: opts.idempotencyKey,
+    });
     process.stdout.write(`${JSON.stringify(receiptOf(result), null, 2)}\n`);
     return;
   }
@@ -270,7 +279,11 @@ async function main() {
   }
 
   if (command === 'fetch') {
-    const res = await client.fetch(url, { headers: headersFrom(opts.headers) });
+    const res = await client.fetch(
+      url,
+      { headers: headersFrom(opts.headers) },
+      { idempotencyKey: opts.idempotencyKey },
+    );
     const text = await res.text();
     if (opts.json) {
       process.stdout.write(

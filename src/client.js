@@ -29,6 +29,13 @@
  * loop of them: `budgetUsd` bounds everything the client signs.
  */
 
+import {
+  claimIsFresh,
+  DEFAULT_IDEMPOTENCY_TTL_MS,
+  fileIdempotencyStore,
+  idempotencyId,
+  memoryIdempotencyStore,
+} from './idempotency.js';
 import { fileStore, memoryStore, originOf } from './passes.js';
 import { walletFromKey } from './wallet.js';
 import { amountUsd, readOffer, readReceipt, selectAccept, signPayment } from './x402.js';
@@ -101,6 +108,18 @@ export function createClient(options = {}) {
 
   const wallet = options.wallet ?? (key ? walletFromKey(key) : null);
   const store = options.store === 'file' ? fileStore() : (options.store ?? memoryStore());
+  // Idempotency claims default to the same kind of store as passes: a file-
+  // backed client is a CLI invoked once per call, the one place a process dies
+  // between signing and seeing the response, so its claims must outlive it too.
+  const idemTtlMs = options.idempotencyTtlMs ?? DEFAULT_IDEMPOTENCY_TTL_MS;
+  const idem =
+    options.idempotencyStore === 'file' || (options.idempotencyStore === undefined && options.store === 'file')
+      ? fileIdempotencyStore()
+      : (options.idempotencyStore ?? memoryIdempotencyStore());
+  // One logical payment in flight at a time per key, within this process: two
+  // concurrent calls with the same key share the first's promise rather than
+  // both racing past an empty store and each signing a nonce.
+  const inflight = new Map();
   const allowedPayees = payeesFor(options.payTo);
   // Counted when an authorization is signed, not when it settles: a signed
   // authorization is spendable by whoever holds it, whatever the server says.
@@ -116,16 +135,69 @@ export function createClient(options = {}) {
   const passFor = (url) => store.get(originOf(url));
 
   /**
-   * Pay for a URL and file whatever pass comes back.
-   *
-   * With no `offer` given, the URL is asked first, as JSON, to get one. The
-   * proof is sent on the same request the offer came from: a gateway wants it
-   * on the page or on `/crawl`, a plain resource wants it on itself.
+   * Send one signed authorization, read the response, file any pass, and shape
+   * the result. Shared by a fresh payment and by the re-send of a remembered
+   * one, so both go out byte-for-byte the same way.
    */
-  const pay = async (url, { offer: given, init = {} } = {}) => {
-    const target = String(url instanceof Request ? url.url : url);
-    if (!wallet) throw new X402Error('no-key', 'Nothing to pay with: create the client with a `key` or a `wallet`', { url: target });
+  const settle = async (target, init, signed, usd, offer = null) => {
+    const headers = baseHeaders(init);
+    // CoinPay's dialect reads the v1 name; v2 facilitators read the other.
+    // Sending both costs a few hundred bytes and works against either.
+    headers.set('x-payment', signed.header);
+    headers.set('payment-signature', signed.header);
+    if (!headers.has('accept')) headers.set('accept', 'application/json');
 
+    const paid = await f(target, { ...init, headers });
+    const text = await paid.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+
+    if (paid.status === 402) {
+      const reason = json?.error ?? (text.slice(0, 200) || String(paid.status));
+      throw new X402Error('rejected', `${target} refused the payment: ${reason}`, {
+        status: 402,
+        body: json ?? text,
+        offer,
+        url: target,
+      });
+    }
+
+    const receipt = readReceipt(paid, json);
+    if (receipt.pass) {
+      store.set(originOf(target), {
+        token: receipt.pass,
+        header: receipt.header,
+        expires: receipt.expires,
+        boughtAt: new Date().toISOString(),
+        url: target,
+      });
+    }
+
+    return {
+      status: paid.status,
+      body: json ?? text,
+      receipt,
+      payer: wallet.address,
+      network: signed.network,
+      amount: signed.authorization.value,
+      amountUsd: usd,
+      payTo: signed.payTo,
+      nonce: signed.authorization.nonce,
+      payment: signed.payment,
+    };
+  };
+
+  /**
+   * Resolve an offer, pick an option, sign one authorization, and settle it.
+   * `onSigned` is called with the signed authorization the instant it exists,
+   * before it is sent — the hook that lets an idempotency key remember it so a
+   * retry re-sends this one rather than minting another.
+   */
+  const payOnce = async (target, { offer: given, init = {} }, onSigned) => {
     let offer = given ?? null;
     let body = null;
     if (!offer) {
@@ -177,58 +249,65 @@ export function createClient(options = {}) {
       );
     }
 
-    const { header, authorization, payment } = signPayment(entry, wallet, { validForSeconds });
+    const signed = { ...signPayment(entry, wallet, { validForSeconds }), network: entry.network, payTo: entry.payTo };
     spentUsd += usd;
+    // Remember the authorization before it goes out: if the send is lost, a
+    // retry re-sends this one rather than signing a second, separately
+    // settleable nonce.
+    if (onSigned) onSigned(signed, usd);
 
-    const headers = baseHeaders(init);
-    // CoinPay's dialect reads the v1 name; v2 facilitators read the other.
-    // Sending both costs a few hundred bytes and works against either.
-    headers.set('x-payment', header);
-    headers.set('payment-signature', header);
-    if (!headers.has('accept')) headers.set('accept', 'application/json');
+    return settle(target, init, signed, usd, offer);
+  };
 
-    const paid = await f(target, { ...init, headers });
-    const text = await paid.text();
-    let json = null;
+  /**
+   * Pay for a URL and file whatever pass comes back.
+   *
+   * With no `offer` given, the URL is asked first, as JSON, to get one. The
+   * proof is sent on the same request the offer came from: a gateway wants it
+   * on the page or on `/crawl`, a plain resource wants it on itself.
+   *
+   * Pass an `idempotencyKey` to make a retried purchase safe: the first call
+   * under a key is remembered, and a later call with the same key returns that
+   * result (or re-sends the same authorization if the first never completed)
+   * instead of minting a fresh nonce and paying again. See idempotency.js.
+   */
+  const pay = async (url, { offer: given, init = {}, idempotencyKey } = {}) => {
+    const target = String(url instanceof Request ? url.url : url);
+    if (!wallet) throw new X402Error('no-key', 'Nothing to pay with: create the client with a `key` or a `wallet`', { url: target });
+
+    if (!idempotencyKey) return payOnce(target, { offer: given, init });
+
+    const id = idempotencyId(String(idempotencyKey), target);
+    // A call already running for this key in this process: join it rather than
+    // start a second that would sign its own nonce.
+    if (inflight.has(id)) return inflight.get(id);
+
+    const run = (async () => {
+      const existing = idem.get(id);
+      if (claimIsFresh(existing, idemTtlMs)) {
+        if (existing.status === 'done') return existing.result;
+        if (existing.status === 'pending' && existing.signed) {
+          // The first attempt signed but we never recorded a result (it threw,
+          // or the process died mid-send). Re-send the very same authorization;
+          // its nonce is single-use on chain, so this cannot pay a second time.
+          const result = await settle(target, init, existing.signed, existing.usd);
+          idem.set(id, { status: 'done', result, at: existing.at });
+          return result;
+        }
+      }
+      const result = await payOnce(target, { offer: given, init }, (signed, usd) =>
+        idem.set(id, { status: 'pending', signed, usd, at: Date.now() }),
+      );
+      idem.set(id, { status: 'done', result, at: Date.now() });
+      return result;
+    })();
+
+    inflight.set(id, run);
     try {
-      json = JSON.parse(text);
-    } catch {
-      json = null;
+      return await run;
+    } finally {
+      inflight.delete(id);
     }
-
-    if (paid.status === 402) {
-      const reason = json?.error ?? (text.slice(0, 200) || String(paid.status));
-      throw new X402Error('rejected', `${target} refused the payment: ${reason}`, {
-        status: 402,
-        body: json ?? text,
-        offer,
-        url: target,
-      });
-    }
-
-    const receipt = readReceipt(paid, json);
-    if (receipt.pass) {
-      store.set(originOf(target), {
-        token: receipt.pass,
-        header: receipt.header,
-        expires: receipt.expires,
-        boughtAt: new Date().toISOString(),
-        url: target,
-      });
-    }
-
-    return {
-      status: paid.status,
-      body: json ?? text,
-      receipt,
-      payer: wallet.address,
-      network: entry.network,
-      amount: authorization.value,
-      amountUsd: usd,
-      payTo: entry.payTo,
-      nonce: authorization.nonce,
-      payment,
-    };
   };
 
   /**
@@ -239,7 +318,7 @@ export function createClient(options = {}) {
    * gateway's receipt is not the page; no pass means the paid response was
    * the resource and is returned as it came.
    */
-  const paidFetch = async (input, init = {}, { pay: shouldPay = true } = {}) => {
+  const paidFetch = async (input, init = {}, { pay: shouldPay = true, idempotencyKey } = {}) => {
     const target = String(input instanceof Request ? input.url : input);
     const headers = baseHeaders(init);
 
@@ -260,7 +339,7 @@ export function createClient(options = {}) {
       });
     }
 
-    const result = await pay(target, { offer, init });
+    const result = await pay(target, { offer, init, idempotencyKey });
     if (!result.receipt.pass) {
       return new Response(typeof result.body === 'string' ? result.body : JSON.stringify(result.body), {
         status: result.status,
@@ -281,6 +360,7 @@ export function createClient(options = {}) {
     // between clients (one per fetch implementation, say) leaks no key.
     wallet,
     store,
+    idempotencyStore: idem,
     get spentUsd() {
       return spentUsd;
     },

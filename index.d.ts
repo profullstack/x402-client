@@ -71,6 +71,27 @@ export interface PassStore {
   path?: string;
 }
 
+export interface IdempotencyClaim {
+  /** 'pending' once the authorization is signed, 'done' once a result is known. */
+  status: 'pending' | 'done';
+  /** The signed authorization to re-send on a retry (present while pending). */
+  signed?: unknown;
+  /** The dollar amount the authorization is for. */
+  usd?: number;
+  /** The first call's result, once it completed. */
+  result?: PayResult;
+  /** When the claim was recorded, ms since epoch; a claim past the TTL is ignored. */
+  at: number;
+}
+
+export interface IdempotencyStore {
+  get(id: string): IdempotencyClaim | null;
+  set(id: string, claim: IdempotencyClaim): void;
+  delete(id: string): void;
+  all(): Record<string, IdempotencyClaim>;
+  path?: string;
+}
+
 export interface Receipt {
   pass: string | null;
   header: string;
@@ -114,6 +135,14 @@ export interface ClientOptions {
   userAgent?: string;
   /** Where passes are filed: a store, or 'file' for the default file. Default memory. */
   store?: PassStore | 'file';
+  /**
+   * Where idempotency claims are filed: a store, or 'file' for the default
+   * file. Defaults to the same kind as `store` ('file' when `store` is 'file',
+   * otherwise memory), so a CLI that persists passes also persists claims.
+   */
+  idempotencyStore?: IdempotencyStore | 'file';
+  /** How long an idempotency claim is honoured, in ms. Default 24h. */
+  idempotencyTtlMs?: number;
   /** A fetch to use instead of the global one. */
   fetch?: typeof fetch;
 }
@@ -124,12 +153,25 @@ export interface X402Client {
   /** The wallet, or null. Signs and names itself; holds no readable key. */
   readonly wallet: Wallet | null;
   readonly store: PassStore;
+  /** Where this client files idempotency claims. */
+  readonly idempotencyStore: IdempotencyStore;
   /** Dollars this client has signed authorizations for, counted against budgetUsd. */
   readonly spentUsd: number;
-  /** fetch that presents a filed pass and pays a 402 once. */
-  fetch(input: string | URL | Request, init?: RequestInit, options?: { pay?: boolean }): Promise<Response>;
-  /** Pay for a URL (asking it for the offer first unless one is given) and file any pass. */
-  pay(url: string | URL | Request, options?: { offer?: Offer; init?: RequestInit }): Promise<PayResult>;
+  /** fetch that presents a filed pass and pays a 402 once. Pass an idempotencyKey to make a retried request safe. */
+  fetch(
+    input: string | URL | Request,
+    init?: RequestInit,
+    options?: { pay?: boolean; idempotencyKey?: string },
+  ): Promise<Response>;
+  /**
+   * Pay for a URL (asking it for the offer first unless one is given) and file
+   * any pass. With an `idempotencyKey`, a repeat of the same logical payment
+   * returns the first result instead of signing and sending a second one.
+   */
+  pay(
+    url: string | URL | Request,
+    options?: { offer?: Offer; init?: RequestInit; idempotencyKey?: string },
+  ): Promise<PayResult>;
   /** The live pass filed for a URL's origin. */
   passFor(url: string | URL): StoredPass | null;
 }
@@ -156,6 +198,12 @@ export function randomWallet(): { wallet: Wallet; privateKey: string };
 export function memoryStore(): PassStore;
 export function fileStore(path?: string): PassStore;
 export function defaultPassPath(): string;
+export function memoryIdempotencyStore(): IdempotencyStore;
+export function fileIdempotencyStore(path?: string): IdempotencyStore;
+export function defaultIdempotencyPath(): string;
+export function idempotencyId(key: string, target: string): string;
+export function claimIsFresh(claim: IdempotencyClaim | null, ttlMs: number, now?: number): boolean;
+export const DEFAULT_IDEMPOTENCY_TTL_MS: number;
 export function originOf(url: string | URL): string;
 export function isLive(pass: StoredPass | null | undefined, now?: number): boolean;
 
